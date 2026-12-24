@@ -266,7 +266,7 @@ async fn prepare_excluding_inner(
     let enabled = requested_rebuild
         && preferred.is_none()
         && (!compact || context.state_account_id.is_some());
-    let (context_next, rebuild_plan, body) = if enabled {
+    let (context_next, rebuild_plan, mut body) = if enabled {
         let identity = state.identity.clone();
         let headers_copy = incoming.clone();
         let max_body_bytes = state.options.max_body_bytes;
@@ -557,11 +557,29 @@ async fn prepare_excluding_inner(
         let expanded_previous = original_body
             .get("previous_response_id")
             .is_some_and(Value::is_string);
-        let (context, normalized_body, plan) = super::blocking::run_prepared(state, move || {
+        let fallback_context = (websocket && chat_continuation).then(|| context.clone());
+        let expanded = super::blocking::run_prepared(state, move || {
             let mut normalized = original_body.clone();
             identity.normalize_http_input(&mut context, &original_headers, &mut normalized)?;
             let plan = if expanded_previous {
-                Some(identity.expand_http_previous(&mut context, &original_headers, &normalized, &original_body)?)
+                match identity.expand_http_previous(
+                    &mut context,
+                    &original_headers,
+                    &normalized,
+                    &original_body,
+                ) {
+                    Ok(plan) => Some(plan),
+                    // On an open Chat-backed WebSocket, connection-local History can
+                    // still replay the current anchor even after hot-cache eviction.
+                    Err(error)
+                        if websocket
+                            && chat_continuation
+                            && error.code == "continuation_history_incomplete" =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 identity.configure_rebuild(&mut context, &original_headers, &normalized, enabled)?
             };
@@ -569,33 +587,37 @@ async fn prepare_excluding_inner(
                 return Err(ServiceError::new(413, "continuation_history_too_large",
                     "Expanded conversation exceeds the request size limit; existing history was preserved"));
             }
-            Ok::<_, ServiceError>((context, normalized, plan))
+            Ok::<_, ServiceError>(Some((context, normalized, plan)))
         }).await?;
-        let headers = plan.as_ref().map_or(incoming, |plan| &plan.headers);
-        let body = plan
-            .as_ref()
-            .map_or(normalized_body, |plan| plan.body.clone());
-        let mut prepared = finalize(
-            state,
-            caller,
-            headers,
-            body,
-            context,
-            selected,
-            request,
-            None,
-            false,
-            preferred.is_some(),
-            boundary_tools_prepared,
-        )
-        .await?;
-        prepared.source_body = source_body;
-        prepared.source_headers = source_headers;
-        if prepared.rebuild_plan.is_none() {
-            prepared.rebuild_plan = plan;
+        if let Some((context, normalized_body, plan)) = expanded {
+            let headers = plan.as_ref().map_or(incoming, |plan| &plan.headers);
+            let body = plan
+                .as_ref()
+                .map_or(normalized_body, |plan| plan.body.clone());
+            let mut prepared = finalize(
+                state,
+                caller,
+                headers,
+                body,
+                context,
+                selected,
+                request,
+                None,
+                false,
+                preferred.is_some(),
+                boundary_tools_prepared,
+            )
+            .await?;
+            prepared.source_body = source_body;
+            prepared.source_headers = source_headers;
+            if prepared.rebuild_plan.is_none() {
+                prepared.rebuild_plan = plan;
+            }
+            prepared.rebuild_applied |= expanded_previous;
+            return Ok(prepared);
         }
-        prepared.rebuild_applied |= expanded_previous;
-        return Ok(prepared);
+        context = fallback_context.expect("fallback context reserved for Chat WebSocket");
+        body = source_body;
     }
     let mut prepared = finalize(
         state,

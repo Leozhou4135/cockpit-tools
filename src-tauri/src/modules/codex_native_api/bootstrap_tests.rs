@@ -1013,6 +1013,87 @@ async fn chat_context_rebuild_allows_plain_history_and_rejects_encrypted() {
     assert_eq!(enc_status2, 503, "{enc_text2}");
     assert!(enc_text2.contains("rebuild_protocol_unavailable"), "{enc_text2}");
 
+    // 3. On an already-open Chat WebSocket, connection-local History replay still
+    // succeeds after durable checkpoint eviction removes the hot-cache entry.
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{client::IntoClientRequest, Message},
+        };
+        let mut ws_req = format!("ws://{}/v1/responses", handle.addr)
+            .into_client_request()
+            .unwrap();
+        ws_req
+            .headers_mut()
+            .insert("authorization", "Bearer fixture".parse().unwrap());
+        ws_req
+            .headers_mut()
+            .insert("session-id", "sess-ws-chat".parse().unwrap());
+        let (mut ws, _) = connect_async(ws_req).await.unwrap();
+
+        ws.send(Message::Text(
+            json!({
+                "type": "response.create",
+                "model": "chat-only",
+                "store": false,
+                "input": [{"type": "message", "role": "user", "content": "ws turn 1"}]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut ws_resp_1 = String::new();
+        while let Some(frame) = ws.next().await {
+            if let Message::Text(text) = frame.unwrap() {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(event["type"], "error", "unexpected ws error: {text}");
+                if event["type"] == "response.completed" {
+                    ws_resp_1 = event["response"]["id"].as_str().unwrap().to_owned();
+                    break;
+                }
+            }
+        }
+        assert!(!ws_resp_1.is_empty());
+
+        // Evict all durable checkpoints to simulate hot-cache eviction while keeping the socket open.
+        let conn = rusqlite::Connection::open(temp.path().join("identity.sqlite")).unwrap();
+        conn.execute("DELETE FROM native_rebuild_checkpoints_v1", [])
+            .unwrap();
+        drop(conn);
+
+        ws.send(Message::Text(
+            json!({
+                "type": "response.create",
+                "model": "chat-only",
+                "store": false,
+                "previous_response_id": ws_resp_1,
+                "input": [{"type": "message", "role": "user", "content": "ws turn 2"}]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut completed_turn_2 = false;
+        while let Some(frame) = ws.next().await {
+            if let Message::Text(text) = frame.unwrap() {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(event["type"], "error", "unexpected ws error: {text}");
+                if event["type"] == "response.completed" {
+                    completed_turn_2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(completed_turn_2);
+        let sent = host.chat_requests.lock().unwrap();
+        let last = sent.last().unwrap().to_string();
+        assert!(last.contains("ws turn 1"), "{last}");
+        assert!(last.contains("ws turn 2"), "{last}");
+    }
+
     handle.shutdown(Duration::from_secs(2)).await.unwrap();
     server.abort();
 }
